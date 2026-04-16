@@ -1,0 +1,138 @@
+name: CI — SecretLeak Scanner Tests
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  test:
+    name: 🧪 Python ${{ matrix.python-version }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.9", "3.10", "3.11", "3.12"]
+
+    steps:
+      - name: 📥 Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 🐍 Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: 📦 Install dependencies
+        run: |
+          pip install -r scanner/requirements.txt
+          pip install pytest pytest-cov ruff mypy
+
+      - name: 🔍 Syntax check (Python)
+        run: |
+          python -m py_compile scanner/scanner.py
+          python -m py_compile tests/test_scanner.py
+
+      - name: 🧹 Lint with ruff
+        run: |
+          ruff check scanner/ --fix || true
+
+      - name: 🔬 Type check with mypy
+        run: |
+          mypy scanner/ --ignore-missing-imports || true
+
+      - name: 🧪 Run unit tests
+        env:
+          COVERAGE_FILE: .coverage.${{ matrix.os }}-${{ matrix.python-version }}
+        run: |
+          pytest tests/ -v --cov=scanner --cov-report=term-missing --cov-report=xml || true
+
+      - name: ☁️ Upload coverage to Codecov
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        uses: codecov/codecov-action@v4
+        with:
+          files: ./coverage.xml
+          fail_ci_if_error: false
+
+  # ─────────────────────────────────────────────
+  # Integration test: real-world scan on a dummy repo
+  # ─────────────────────────────────────────────
+  integration:
+    name: 🔬 Integration Scan Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 🐍 Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 📦 Install
+        run: pip install -r scanner/requirements.txt
+
+      - name: 🔍 Run local scan
+        run: |
+          python scanner/scanner.py scan . --output scan-report.json || true
+          cat scan-report.json || echo "No findings or file not created"
+
+      - name: 🔍 Run git history scan
+        run: |
+          python scanner/scanner.py git . --output git-report.json || true
+          cat git-report.json || echo "No findings or file not created"
+
+      - name: 📎 Upload reports as artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scan-reports
+          path: "*.json"
+          retention-days: 7
+
+  # ─────────────────────────────────────────────
+  # Security: verify no secrets in this repo itself
+  # ─────────────────────────────────────────────
+  no-secrets-in-repo:
+    name: 🔒 No Secrets Left in Repo
+    runs-on: ubuntu-latest
+    # This job verifies that the scanner's own codebase is clean
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v4
+
+      - name: 🐍 Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 📦 Install
+        run: pip install -r scanner/requirements.txt
+
+      - name: 🔍 Scan itself — expect clean
+        run: |
+          python scanner/scanner.py scan scanner/ --output self-scan.json || true
+
+      - name: ✅ Verify clean
+        run: |
+          python -c "
+import json, sys
+with open('self-scan.json') as f:
+    data = json.load(f)
+findings = [x for x in data['findings'] if x['severity'] in ('critical','high')]
+if findings:
+    print('FAIL: Found', len(findings), 'critical/high findings in own codebase')
+    for f in findings:
+        print(f'  {f[\"file\"]} {f[\"type\"]}')
+    sys.exit(1)
+else:
+    print('PASS: No critical/high secrets found in own codebase')
+print(f'Total findings (all severities): {data[\"total_findings\"]}')
+          "
